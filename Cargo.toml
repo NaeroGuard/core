@@ -1,0 +1,23 @@
+[package]
+name = "naeroguard-core"
+version = "0.1.0"
+edition = "2021"
+description = "Parsing, compiling and matching core for NaeroGuard"
+license = "MIT"
+repository = "https://github.com/NaeroGuard/core"
+
+[lib]
+name = "naeroguard_core"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+memmap2 = "0.9"
+thiserror = "2"
+
+[build-dependencies]
+cbindgen = "0.29"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"
