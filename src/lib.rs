@@ -1,12 +1,16 @@
 //! NaeroGuard core: splits AdGuard/uBlock-style filter lists, compiles the
 //! DNS bucket into a compact binary trie, matches domains via mmap, and
-//! emits Safari Content Blocker JSON (`blocker_1.json` … `blocker_6.json`).
+//! emits Safari Content Blocker JSON (`blocker_1.json` … `blocker_6.json`),
+//! Chrome/Firefox DNR JSON (`dnr_rules.json`), and a Firefox MV2 domain
+//! list (`firefox_domains.json`).
 
 pub mod compiler;
+pub mod dnr;
 pub mod matcher;
 pub mod safari;
 pub mod splitter;
 
+pub use dnr::DnrStats;
 pub use matcher::Matcher;
 pub use safari::SafariStats;
 pub use splitter::{split_line, split_rules, split_text, DnsRule, SplitResult};
@@ -39,10 +43,17 @@ pub struct CompileStats {
     pub safari_written: usize,
     /// Browser-bucket rules the Safari compiler had to drop.
     pub safari_skipped: usize,
+    /// Rules written to `dnr_rules.json` (Chrome/Firefox DNR).
+    pub dnr_written: usize,
+    /// Browser-bucket rules DNR could not express (mostly cosmetic).
+    pub dnr_skipped: usize,
+    /// Domains written to `firefox_domains.json` (block + allow).
+    pub firefox_domains: usize,
 }
 
 /// Compile raw filter lists plus custom rules into `output_dir`:
-/// `dns_rules.bin` and `blocker_1.json` … `blocker_6.json`.
+/// `dns_rules.bin`, `blocker_1.json` … `blocker_6.json`, `dnr_rules.json`,
+/// and `firefox_domains.json`.
 pub fn compile_all(
     raw_lists: &[String],
     custom_rules: &[String],
@@ -62,6 +73,8 @@ pub fn compile_all(
     fs::write(output_dir.join("dns_rules.bin"), &binary)?;
 
     let safari_stats = safari::compile(&split.browser, output_dir)?;
+    let dnr_stats = dnr::compile(&split.dns, &split.browser, output_dir)?;
+    let firefox_domains = write_firefox_domains(&split.dns, output_dir)?;
 
     Ok(CompileStats {
         dns_rules: split.dns.len(),
@@ -69,7 +82,66 @@ pub fn compile_all(
         skipped: split.skipped,
         safari_written: safari_stats.written,
         safari_skipped: safari_stats.skipped,
+        dnr_written: dnr_stats.written,
+        dnr_skipped: dnr_stats.skipped,
+        firefox_domains,
     })
+}
+
+/// Write `firefox_domains.json`: `{ "block": [...], "allow": [...] }`.
+/// Used by the Firefox MV2 `webRequest` blocker (no shared web repo).
+fn write_firefox_domains(dns: &[DnsRule], output_dir: &Path) -> Result<usize, CoreError> {
+    let mut block: Vec<String> = Vec::new();
+    let mut allow: Vec<String> = Vec::new();
+    for rule in dns {
+        let domain = rule.domain.trim_end_matches('.').to_ascii_lowercase();
+        if domain.split('.').any(|l| l.is_empty()) {
+            continue;
+        }
+        if rule.exception {
+            allow.push(domain);
+        } else {
+            block.push(domain);
+        }
+    }
+    // Dedup while preserving order (splitter may repeat across lists).
+    block.sort();
+    block.dedup();
+    allow.sort();
+    allow.dedup();
+
+    let mut json = String::from("{\"block\":[");
+    for (i, d) in block.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push_str(&escape_json_string(d));
+    }
+    json.push_str("],\"allow\":[");
+    for (i, d) in allow.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push_str(&escape_json_string(d));
+    }
+    json.push_str("]}");
+    fs::write(output_dir.join("firefox_domains.json"), json)?;
+    Ok(block.len() + allow.len())
+}
+
+fn escape_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 // ── C ABI (for the Apple / Android system extensions) ──────────────────

@@ -85,6 +85,24 @@ example.com##.ad-banner
     }
     assert_eq!(total, stats.safari_written);
 
+    // DNR rules for Chromium MV3.
+    let dnr_text = fs::read_to_string(dir.join("dnr_rules.json")).expect("dnr_rules.json");
+    let dnr: serde_json::Value = serde_json::from_str(&dnr_text).expect("valid dnr json");
+    assert!(dnr.is_array());
+    assert_eq!(dnr.as_array().unwrap().len(), stats.dnr_written);
+    // 4 DNS (block/allow) + 1 path rule (cosmetic skipped).
+    assert_eq!(stats.dnr_written, 5);
+    assert_eq!(stats.dnr_skipped, 1);
+
+    // Firefox MV2 domain lists.
+    let ff_text = fs::read_to_string(dir.join("firefox_domains.json")).expect("firefox_domains");
+    let ff: serde_json::Value = serde_json::from_str(&ff_text).expect("valid ff json");
+    let block = ff["block"].as_array().unwrap();
+    let allow = ff["allow"].as_array().unwrap();
+    assert_eq!(block.len(), 3); // ads, malware, custom
+    assert_eq!(allow.len(), 1); // allowed.ads.example.com
+    assert_eq!(stats.firefox_domains, 4);
+
     cleanup(&dir);
 }
 
