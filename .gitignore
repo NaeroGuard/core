@@ -1,2 +1,4 @@
 # NaeroGuard
 .DS_Store
+/target/
+/include/

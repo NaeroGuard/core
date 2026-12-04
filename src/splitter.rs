@@ -50,9 +50,8 @@ pub fn split_line(line: &str, out: &mut SplitResult) {
     };
 
     // Cosmetic rules always belong to the browser bucket.
-    if let Some((domain_part, sep, selector)) = split_cosmetic(rest) {
-        let _ = (domain_part, sep, selector);
-        out.browser.push(rest.to_string());
+    if split_cosmetic(rest).is_some() {
+        out.browser.push(rule.to_string());
         return;
     }
     // Stray '#' lines that are not cosmetic rules are junk.
@@ -61,9 +60,16 @@ pub fn split_line(line: &str, out: &mut SplitResult) {
         return;
     }
 
-    if let Some(domain) = dns_domain_of(rest) {
-        out.dns.push(DnsRule { domain, exception });
-        return;
+    match dns_domain_of(rest) {
+        DnsClass::Valid(domain) => {
+            out.dns.push(DnsRule { domain, exception });
+            return;
+        }
+        DnsClass::Invalid => {
+            out.skipped += 1;
+            return;
+        }
+        DnsClass::NotDns => {}
     }
 
     if looks_like_domain(rest) {
@@ -124,20 +130,35 @@ fn looks_like_ip(s: &str) -> bool {
     s.chars().all(|c| c.is_ascii_hexdigit() || c == '.' || c == ':')
 }
 
-/// If `rule` (without `@@`) is a pure `||domain^`-style DNS rule, return the
-/// normalized domain. Path, wildcard and `$option` suffixes disqualify it.
-fn dns_domain_of(rule: &str) -> Option<String> {
-    let body = rule.strip_prefix("||")?;
+/// Classification of a rule body (after stripping `@@`) for the DNS bucket.
+enum DnsClass {
+    /// Not a `||domain…` rule at all (path, options, bare host, …).
+    NotDns,
+    /// Looks like `||domain` but the domain itself is malformed.
+    Invalid,
+    /// A pure domain rule; carries the normalized domain.
+    Valid(String),
+}
+
+/// If `rule` (without `@@`) is a pure `||domain^`-style DNS rule, classify it.
+/// Path, wildcard and `$option` suffixes disqualify it (`NotDns`).
+fn dns_domain_of(rule: &str) -> DnsClass {
+    let Some(body) = rule.strip_prefix("||") else {
+        return DnsClass::NotDns;
+    };
     let end = body
-        .find(|c| matches!(c, '^' | '/' | '?' | '*' | '|' | '$'))
+        .find(['^', '/', '?', '*', '|', '$'])
         .unwrap_or(body.len());
     let (domain_part, suffix) = body.split_at(end);
     match suffix.chars().next() {
         None => {}
         Some('^') if suffix.len() == 1 => {}
-        _ => return None, // path, options, wildcards → browser bucket
+        _ => return DnsClass::NotDns, // path, options, wildcards → browser bucket
     }
-    normalize_domain(domain_part)
+    match normalize_domain(domain_part) {
+        Some(domain) => DnsClass::Valid(domain),
+        None => DnsClass::Invalid,
+    }
 }
 
 /// `true` if the bare rule looks like a hostname (at least two labels,
@@ -151,6 +172,9 @@ fn looks_like_domain(s: &str) -> bool {
     let mut last = "";
     for label in s.split('.') {
         if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
             return false;
         }
         if !label
@@ -187,14 +211,14 @@ fn normalize_domain(s: &str) -> Option<String> {
 
 /// Find a cosmetic separator (`##`, `#@#`, `#?#`, …) in a rule.
 /// Returns `(domain_part, separator, selector)`.
-fn split_cosmetic(rule: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn split_cosmetic(rule: &str) -> Option<(&str, &str, &str)> {
     let idx = rule.find('#')?;
     let after = &rule[idx..];
     // Longest separators first.
     const SEPS: [&str; 7] = ["#@$#", "#@?#", "#@#", "#%#", "#$#", "#?#", "##"];
     for sep in SEPS {
-        if after.starts_with(sep) {
-            return Some((&rule[..idx], sep, &after[sep.len()..]));
+        if let Some(selector) = after.strip_prefix(sep) {
+            return Some((&rule[..idx], sep, selector));
         }
     }
     None
@@ -308,6 +332,18 @@ mod tests {
         let out = split_rules(["||bad..domain^", "||-leading.example.com^", "singlelabel"]);
         assert_eq!(out.dns.len(), 0);
         assert_eq!(out.skipped, 3);
+    }
+
+    #[test]
+    fn exception_cosmetic_keeps_at_prefix() {
+        let b = browser("@@example.com##.ad-banner");
+        assert_eq!(b, vec!["@@example.com##.ad-banner".to_string()]);
+    }
+
+    #[test]
+    fn exception_path_rule_keeps_at_prefix() {
+        let b = browser("@@||ads.example.com/banner/*");
+        assert_eq!(b, vec!["@@||ads.example.com/banner/*".to_string()]);
     }
 
     #[test]

@@ -19,14 +19,14 @@ use std::collections::{BTreeMap, HashMap};
 use crate::splitter::DnsRule;
 use crate::CoreError;
 
-pub const MAGIC: [u8; 4] = *b"NGB1";
-pub const VERSION: u32 = 1;
-pub const HEADER_SIZE: usize = 24;
-pub const NODE_SIZE: usize = 16;
-pub const EDGE_SIZE: usize = 12;
+pub(crate) const MAGIC: [u8; 4] = *b"NGB1";
+pub(crate) const VERSION: u32 = 1;
+pub(crate) const HEADER_SIZE: usize = 24;
+pub(crate) const NODE_SIZE: usize = 16;
+pub(crate) const EDGE_SIZE: usize = 12;
 
-pub const FLAG_BLOCK: u32 = 1;
-pub const FLAG_ALLOW: u32 = 2;
+pub(crate) const FLAG_BLOCK: u32 = 1;
+pub(crate) const FLAG_ALLOW: u32 = 2;
 
 struct BuildNode {
     /// Sorted by label (BTreeMap) so serialized edges are binary-searchable.
@@ -42,8 +42,16 @@ pub fn compile(rules: &[DnsRule]) -> Result<Vec<u8>, CoreError> {
     }];
 
     for rule in rules {
+        let domain = rule.domain.trim_end_matches('.').to_ascii_lowercase();
+        let labels: Vec<&str> = domain.split('.').collect();
+        if labels.iter().any(|l| l.is_empty()) {
+            return Err(CoreError::Format(format!(
+                "invalid domain in rule: {:?}",
+                rule.domain
+            )));
+        }
         let mut cur = 0usize;
-        for label in rule.domain.split('.').rev() {
+        for label in labels.into_iter().rev() {
             let next = if let Some(&idx) = nodes[cur].children.get(label) {
                 idx
             } else {
