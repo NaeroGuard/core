@@ -27,12 +27,14 @@ fn main() {
     }
     let stats = compile_all(&lists, &[], &out).expect("compile_all");
     println!(
-        "wrote {} -> dns={} safari={} dnr={} (skipped dnr={}) firefox={}",
+        "wrote {} -> dns={} safari={} dnr={} (rulesets={}, skipped dnr={}) firefox={} (urlRules={})",
         out.display(),
         stats.dns_rules,
         stats.safari_written,
         stats.dnr_written,
+        stats.dnr_rulesets,
         stats.dnr_skipped,
-        stats.firefox_domains
+        stats.firefox_domains,
+        stats.firefox_url_rules
     );
 }
