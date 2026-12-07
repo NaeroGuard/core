@@ -47,8 +47,12 @@ pub struct CompileStats {
     pub dnr_written: usize,
     /// Browser-bucket rules DNR could not express (mostly cosmetic).
     pub dnr_skipped: usize,
+    /// Static DNR rulesets written (`dnr_rules_1.json` …).
+    pub dnr_rulesets: usize,
     /// Domains written to `firefox_domains.json` (block + allow).
     pub firefox_domains: usize,
+    /// `urlFilter` rules written to `firefox_domains.json`.
+    pub firefox_url_rules: usize,
 }
 
 /// Compile raw filter lists plus custom rules into `output_dir`:
@@ -74,9 +78,10 @@ pub fn compile_all(
 
     let safari_stats = safari::compile(&split.browser, output_dir)?;
     let dnr_stats = dnr::compile(&split.dns, &split.browser, output_dir)?;
-    let firefox_domains = write_firefox_domains(&split.dns, output_dir)?;
+    let (firefox_domains, firefox_url_rules) =
+        write_firefox_domains(&split.dns, &split.browser, output_dir)?;
 
-    Ok(CompileStats {
+    let stats = CompileStats {
         dns_rules: split.dns.len(),
         browser_rules: split.browser.len(),
         skipped: split.skipped,
@@ -84,13 +89,47 @@ pub fn compile_all(
         safari_skipped: safari_stats.skipped,
         dnr_written: dnr_stats.written,
         dnr_skipped: dnr_stats.skipped,
+        dnr_rulesets: dnr_stats.rulesets,
         firefox_domains,
-    })
+        firefox_url_rules,
+    };
+    write_rules_version(&stats, output_dir)?;
+    Ok(stats)
 }
 
-/// Write `firefox_domains.json`: `{ "block": [...], "allow": [...] }`.
+/// Write `rules_version.json` so extensions and the app can show which
+/// rule set is active and when it was generated. `version` is the Unix
+/// timestamp (seconds) of the compile; consumers compare it to decide
+/// whether a newer export is available.
+fn write_rules_version(stats: &CompileStats, output_dir: &Path) -> Result<(), CoreError> {
+    let version = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let json = format!(
+        "{{\"version\":{version},\"dnsRules\":{},\"dnrWritten\":{},\"dnrRulesets\":{},\"firefoxDomains\":{},\"firefoxUrlRules\":{},\"safariWritten\":{}}}",
+        stats.dns_rules,
+        stats.dnr_written,
+        stats.dnr_rulesets,
+        stats.firefox_domains,
+        stats.firefox_url_rules,
+        stats.safari_written,
+    );
+    fs::write(output_dir.join("rules_version.json"), json)?;
+    Ok(())
+}
+
+/// Write `firefox_domains.json`:
+/// `{ "block": [...], "allow": [...], "urlRules": [{ "urlFilter": …, "exception": bool }] }`.
 /// Used by the Firefox MV2 `webRequest` blocker (no shared web repo).
-fn write_firefox_domains(dns: &[DnsRule], output_dir: &Path) -> Result<usize, CoreError> {
+/// Domain rules cover pure `||domain^` blocks; `urlRules` cover the
+/// path/parameter network rules the domain list cannot express.
+/// Returns `(domains, url_rules)`.
+fn write_firefox_domains(
+    dns: &[DnsRule],
+    browser: &[String],
+    output_dir: &Path,
+) -> Result<(usize, usize), CoreError> {
     let mut block: Vec<String> = Vec::new();
     let mut allow: Vec<String> = Vec::new();
     for rule in dns {
@@ -110,6 +149,8 @@ fn write_firefox_domains(dns: &[DnsRule], output_dir: &Path) -> Result<usize, Co
     allow.sort();
     allow.dedup();
 
+    let url_rules = dnr::url_filter_rules(browser);
+
     let mut json = String::from("{\"block\":[");
     for (i, d) in block.iter().enumerate() {
         if i > 0 {
@@ -124,9 +165,20 @@ fn write_firefox_domains(dns: &[DnsRule], output_dir: &Path) -> Result<usize, Co
         }
         json.push_str(&escape_json_string(d));
     }
+    json.push_str("],\"urlRules\":[");
+    for (i, r) in url_rules.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push_str("{\"urlFilter\":");
+        json.push_str(&escape_json_string(&r.url_filter));
+        json.push_str(",\"exception\":");
+        json.push_str(if r.exception { "true" } else { "false" });
+        json.push('}');
+    }
     json.push_str("]}");
     fs::write(output_dir.join("firefox_domains.json"), json)?;
-    Ok(block.len() + allow.len())
+    Ok((block.len() + allow.len(), url_rules.len()))
 }
 
 fn escape_json_string(s: &str) -> String {

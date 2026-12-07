@@ -47,27 +47,113 @@ pub struct DnrStats {
     pub written: usize,
     /// Rules that could not be expressed in DNR (cosmetic, bad syntax).
     pub skipped: usize,
-    /// Number of rulesets written (1 for the combined file).
+    /// Number of rulesets written (chunked files `dnr_rules_1.json` …).
     pub rulesets: usize,
 }
 
-/// Compile DNS + browser rules into `output_dir/dnr_rules.json`.
+/// One browser-bucket network rule expressed as a DNR-style `urlFilter`,
+/// for consumers that cannot use DNR (Firefox MV2 `webRequest`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlRule {
+    /// ABP-style URL pattern (see [`pattern_to_url_filter`]).
+    pub url_filter: String,
+    /// `true` for exception rules (`@@…`) — allow wins over block.
+    pub exception: bool,
+}
+
+/// Compile DNS + browser rules into chunked static rulesets
+/// `output_dir/dnr_rules_1.json` … `dnr_rules_N.json`, each holding at most
+/// [`MAX_RULES_PER_RULESET`] rules (Chrome allows 30k per static ruleset;
+/// we stay below that so a ruleset always loads).
 ///
-/// Also returns the stats. All rules live in one array; callers that need
-/// static-ruleset chunking can split on [`MAX_RULES_PER_RULESET`].
+/// For backward compatibility `output_dir/dnr_rules.json` is also written
+/// and always contains exactly the first chunk. Consumers that need the
+/// full set must read all `dnr_rules_*.json` files in order.
+///
+/// Also returns the stats. Rule IDs are sequential across chunks (1..=written).
 pub fn compile(
     dns: &[DnsRule],
     browser: &[String],
     output_dir: &Path,
 ) -> Result<DnrStats, CoreError> {
-    let (json, stats) = render(dns, browser)?;
+    let (objects, skipped) = render_objects(dns, browser)?;
     fs::create_dir_all(output_dir)?;
-    fs::write(output_dir.join("dnr_rules.json"), json)?;
-    Ok(stats)
+    let rulesets = objects.chunks(MAX_RULES_PER_RULESET).count().max(1);
+    for (i, chunk) in objects.chunks(MAX_RULES_PER_RULESET).enumerate() {
+        let json = if chunk.is_empty() {
+            "[]".to_string()
+        } else {
+            format!("[{}]", chunk.join(","))
+        };
+        fs::write(output_dir.join(format!("dnr_rules_{}.json", i + 1)), &json)?;
+        // Keep the legacy single file pointing at the first chunk.
+        if i == 0 {
+            fs::write(output_dir.join("dnr_rules.json"), &json)?;
+        }
+    }
+    // Empty input still yields one (empty) ruleset, as before.
+    if objects.is_empty() {
+        fs::write(output_dir.join("dnr_rules_1.json"), "[]")?;
+        fs::write(output_dir.join("dnr_rules.json"), "[]")?;
+    }
+    Ok(DnrStats {
+        written: objects.len(),
+        skipped,
+        rulesets,
+    })
 }
 
 /// Render DNS + browser rules to a JSON array string (no trailing newline).
 pub fn render(dns: &[DnsRule], browser: &[String]) -> Result<(String, DnrStats), CoreError> {
+    let (objects, skipped) = render_objects(dns, browser)?;
+    let json = if objects.is_empty() {
+        "[]".to_string()
+    } else {
+        format!("[{}]", objects.join(","))
+    };
+    let stats = DnrStats {
+        written: objects.len(),
+        skipped,
+        rulesets: 1,
+    };
+    Ok((json, stats))
+}
+
+/// Extract the non-cosmetic browser-bucket network rules as `urlFilter`
+/// rules, for consumers without DNR (Firefox MV2 `webRequest`). Cosmetic
+/// rules are skipped (no network equivalent); `$options` are dropped —
+/// the pattern alone decides the match, exceptions win over blocks.
+pub fn url_filter_rules(browser: &[String]) -> Vec<UrlRule> {
+    let mut out = Vec::new();
+    for raw in browser {
+        let rule = raw.trim();
+        if rule.is_empty() {
+            continue;
+        }
+        let (rest, exception) = match rule.strip_prefix("@@") {
+            Some(r) => (r, true),
+            None => (rule, false),
+        };
+        if split_cosmetic(rest).is_some() {
+            continue;
+        }
+        let pattern = match rest.split_once('$') {
+            Some((p, _)) => p,
+            None => rest,
+        };
+        if let Some(filter) = pattern_to_url_filter(pattern) {
+            out.push(UrlRule {
+                url_filter: filter,
+                exception,
+            });
+        }
+    }
+    out
+}
+
+/// Render DNS + browser rules to individual DNR rule-object strings
+/// (IDs sequential from 1). Shared by [`render`] and [`compile`].
+fn render_objects(dns: &[DnsRule], browser: &[String]) -> Result<(Vec<String>, usize), CoreError> {
     let mut objects: Vec<String> = Vec::new();
     let mut skipped = 0usize;
     let mut next_id: u32 = 1;
@@ -100,17 +186,7 @@ pub fn render(dns: &[DnsRule], browser: &[String]) -> Result<(String, DnrStats),
         }
     }
 
-    let json = if objects.is_empty() {
-        "[]".to_string()
-    } else {
-        format!("[{}]", objects.join(","))
-    };
-    let stats = DnrStats {
-        written: objects.len(),
-        skipped,
-        rulesets: 1,
-    };
-    Ok((json, stats))
+    Ok((objects, skipped))
 }
 
 /// Convert one raw browser-bucket rule to a DNR rule object.
@@ -386,6 +462,44 @@ mod tests {
         assert!(text.starts_with('['));
         assert!(text.contains("ads.example.com"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compile_chunks_large_rulesets() {
+        let dir = temp_dir("chunk");
+        let rules: Vec<DnsRule> = (0..MAX_RULES_PER_RULESET + 1)
+            .map(|i| dns(&format!("d{i}.example.com"), false))
+            .collect();
+        let stats = compile(&rules, &[], &dir).unwrap();
+        assert_eq!(stats.written, MAX_RULES_PER_RULESET + 1);
+        assert_eq!(stats.rulesets, 2);
+        let first = fs::read_to_string(dir.join("dnr_rules_1.json")).unwrap();
+        let second = fs::read_to_string(dir.join("dnr_rules_2.json")).unwrap();
+        // IDs stay sequential across chunks; chunk 1 is full, chunk 2 has 1 rule.
+        assert!(first.contains(r#""id":25000"#));
+        assert!(!first.contains(r#""id":25001"#));
+        assert!(second.contains(r#""id":25001"#));
+        assert!(second.contains("d25000.example.com"));
+        // Legacy single file == first chunk.
+        let legacy = fs::read_to_string(dir.join("dnr_rules.json")).unwrap();
+        assert_eq!(legacy, first);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn url_filter_rules_skip_cosmetics_and_keep_exceptions() {
+        let rules = url_filter_rules(&[
+            "||ads.example.com/banner/*".into(),
+            "@@||ok.example.com/banner/*".into(),
+            "example.com##.ad-banner".into(),
+            "||tracker.example.com^$third-party".into(),
+        ]);
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[0].url_filter, "||ads.example.com/banner/*");
+        assert!(!rules[0].exception);
+        assert!(rules[1].exception);
+        assert_eq!(rules[2].url_filter, "||tracker.example.com^");
+        assert!(!rules[2].exception);
     }
 
     #[test]
